@@ -12,8 +12,8 @@ import software.amazon.encryption.s3.materials.EncryptionMaterials;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
+import java.security.MessageDigest;
 import java.security.Provider;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
 
@@ -34,6 +34,9 @@ public class MultipartUploadMaterials implements CryptographicMaterials {
     private long _plaintextLength;
     private boolean hasFinalPartBeenSeen;
     private final Cipher _cipher;
+    private byte[] _keyCommitment;
+    private byte[] _messageId;
+    private byte[] _iv;
 
     private MultipartUploadMaterials(Builder builder) {
         this._s3Request = builder._s3Request;
@@ -43,6 +46,9 @@ public class MultipartUploadMaterials implements CryptographicMaterials {
         this._cryptoProvider = builder._cryptoProvider;
         this._plaintextLength = builder._plaintextLength;
         this._cipher = builder._cipher;
+        this._keyCommitment = builder._keyCommitment;
+        this._messageId = builder._messageId;
+        this._iv = builder._iv;
     }
 
     static public Builder builder() {
@@ -73,7 +79,7 @@ public class MultipartUploadMaterials implements CryptographicMaterials {
      */
     @Override
     public Cipher getCipher(byte[] iv) {
-        if (!Arrays.equals(iv, _cipher.getIV())) {
+        if (!MessageDigest.isEqual(iv, _cipher.getIV())) {
             throw new S3EncryptionClientException("IVs in MultipartUploadMaterials do not match!");
         }
         return _cipher;
@@ -178,6 +184,30 @@ public class MultipartUploadMaterials implements CryptographicMaterials {
         return CipherMode.MULTIPART_ENCRYPT;
     }
 
+    @Override
+    public byte[] getKeyCommitment() {
+        return _keyCommitment != null ? _keyCommitment.clone() : null;
+    }
+
+    @Override
+    public byte[] messageId() {
+        return _messageId != null ? _messageId.clone() : null;
+    }
+
+    @Override
+    public byte[] iv() {
+        return _iv != null ? _iv.clone() : null;
+    }
+
+    public void setKeyCommitment(byte[] keyCommitment) {
+        _keyCommitment = keyCommitment;
+    }
+
+    public void setIvAndMessageId(byte[] iv, byte[] messageId) {
+        this._iv = iv;
+        this._messageId = messageId;
+    }
+
     static public class Builder {
         private S3Request _s3Request = null;
         private AlgorithmSuite _algorithmSuite = AlgorithmSuite.ALG_AES_256_GCM_IV12_TAG16_NO_KDF;
@@ -186,6 +216,9 @@ public class MultipartUploadMaterials implements CryptographicMaterials {
         private long _plaintextLength = 0;
         private Provider _cryptoProvider = null;
         private Cipher _cipher = null;
+        private byte[] _keyCommitment = null;
+        private byte[] _iv = null;
+        private byte[] _messageId = null;
 
         private Builder() {
         }
@@ -228,6 +261,9 @@ public class MultipartUploadMaterials implements CryptographicMaterials {
             _encryptionContext = materials.encryptionContext();
             _plaintextDataKey = materials.plaintextDataKey();
             _cryptoProvider = materials.cryptoProvider();
+            _keyCommitment = materials.getKeyCommitment();
+            _iv = materials.iv();
+            _messageId = materials.messageId();
             return this;
         }
 

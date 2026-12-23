@@ -20,22 +20,33 @@ public class CipherSubscriber implements Subscriber<ByteBuffer> {
     private final Long contentLength;
     private final CryptographicMaterials materials;
     private byte[] iv;
+    private byte[] messageId;
     private boolean isLastPart;
 
     private byte[] outputBuffer;
 
-    CipherSubscriber(Subscriber<? super ByteBuffer> wrappedSubscriber, Long contentLength, CryptographicMaterials materials, byte[] iv, boolean isLastPart) {
+    CipherSubscriber(Subscriber<? super ByteBuffer> wrappedSubscriber, Long contentLength, CryptographicMaterials materials, byte[] iv, byte[] messageId, boolean isLastPart) {
         this.wrappedSubscriber = wrappedSubscriber;
         this.contentLength = contentLength;
         this.materials = materials;
         this.iv = iv;
+        this.messageId = messageId;
         cipher = materials.getCipher(iv);
         this.isLastPart = isLastPart;
     }
 
+    CipherSubscriber(Subscriber<? super ByteBuffer> wrappedSubscriber, Long contentLength, CryptographicMaterials materials, byte[] iv, byte[] messageId) {
+        // When no partType is specified, it's not multipart, so there's one part, which must be the last
+        this(wrappedSubscriber, contentLength, materials, iv, messageId, true);
+    }
+
+    CipherSubscriber(Subscriber<? super ByteBuffer> wrappedSubscriber, Long contentLength, CryptographicMaterials materials, byte[] iv, boolean isLastPart) {
+        this(wrappedSubscriber, contentLength, materials, iv, null, isLastPart);
+    }
+
     CipherSubscriber(Subscriber<? super ByteBuffer> wrappedSubscriber, Long contentLength, CryptographicMaterials materials, byte[] iv) {
         // When no partType is specified, it's not multipart, so there's one part, which must be the last
-        this(wrappedSubscriber, contentLength, materials, iv, true);
+        this(wrappedSubscriber, contentLength, materials, iv, null, true);
     }
 
     @Override

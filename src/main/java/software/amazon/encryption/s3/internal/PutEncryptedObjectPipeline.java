@@ -26,6 +26,7 @@ public class PutEncryptedObjectPipeline {
     final private CryptographicMaterialsManager _cryptoMaterialsManager;
     final private AsyncContentEncryptionStrategy _asyncContentEncryptionStrategy;
     final private ContentMetadataEncodingStrategy _contentMetadataEncodingStrategy;
+    final private AlgorithmSuite _encryptionAlgorithm;
 
     public static Builder builder() {
         return new Builder();
@@ -36,6 +37,7 @@ public class PutEncryptedObjectPipeline {
         this._cryptoMaterialsManager = builder._cryptoMaterialsManager;
         this._asyncContentEncryptionStrategy = builder._asyncContentEncryptionStrategy;
         this._contentMetadataEncodingStrategy = builder._contentMetadataEncodingStrategy;
+        this._encryptionAlgorithm = builder._encryptionAlgorithm;
     }
 
     public CompletableFuture<PutObjectResponse> putObject(PutObjectRequest request, AsyncRequestBody requestBody) {
@@ -56,7 +58,7 @@ public class PutEncryptedObjectPipeline {
             contentLength = requestBody.contentLength().orElse(-1L);
         }
 
-        if (contentLength > AlgorithmSuite.ALG_AES_256_GCM_IV12_TAG16_NO_KDF.cipherMaxContentLengthBytes()) {
+        if (contentLength > _encryptionAlgorithm.cipherMaxContentLengthBytes()) {
             throw new S3EncryptionClientException("The contentLength of the object you are attempting to encrypt exceeds" +
                     "the maximum length allowed for GCM encryption.");
         }
@@ -64,14 +66,24 @@ public class PutEncryptedObjectPipeline {
         EncryptionMaterialsRequest encryptionMaterialsRequest = EncryptionMaterialsRequest.builder()
                 .s3Request(request)
                 .plaintextLength(contentLength)
+                //= specification/s3-encryption/encryption.md#content-encryption
+                //# The S3EC MUST use the encryption algorithm configured during [client](./client.md) initialization.
+                .encryptionAlgorithm(_encryptionAlgorithm)
                 .build();
 
         EncryptionMaterials materials = _cryptoMaterialsManager.getEncryptionMaterials(encryptionMaterialsRequest);
+        if (materials == null) {
+            throw new S3EncryptionClientException("Encryption materials cannot be null during content encryption. " +
+                    "This may be caused by a misconfigured custom CMM implementation, or " +
+                    "a suppressed exception from CMM invocation due to a network failure.");
+        }
 
         EncryptedContent encryptedContent = _asyncContentEncryptionStrategy.encryptContent(materials, requestBody);
 
+        // Committing algorithm suites store the Message ID in place of the IV
+        final byte[] contentIV = materials.algorithmSuite().isCommitting() ? materials.messageId() : encryptedContent.getIv();
         Map<String, String> metadata = new HashMap<>(request.metadata());
-        metadata = _contentMetadataEncodingStrategy.encodeMetadata(materials, encryptedContent.getIv(), metadata);
+        metadata = _contentMetadataEncodingStrategy.encodeMetadata(materials, contentIV, metadata);
         PutObjectRequest encryptedPutRequest = request.toBuilder()
                 .overrideConfiguration(API_NAME_INTERCEPTOR)
                 .contentLength(encryptedContent.getCiphertextLength())
@@ -86,6 +98,7 @@ public class PutEncryptedObjectPipeline {
         private SecureRandom _secureRandom;
         private AsyncContentEncryptionStrategy _asyncContentEncryptionStrategy;
         private final ContentMetadataEncodingStrategy _contentMetadataEncodingStrategy = ContentMetadataStrategy.OBJECT_METADATA;
+        private AlgorithmSuite _encryptionAlgorithm;
 
 
         private Builder() {
@@ -111,7 +124,15 @@ public class PutEncryptedObjectPipeline {
             return this;
         }
 
+        public Builder encryptionAlgorithm(AlgorithmSuite encryptionAlgorithm) {
+            this._encryptionAlgorithm = encryptionAlgorithm;
+            return this;
+        }
+
         public PutEncryptedObjectPipeline build() {
+            if (_encryptionAlgorithm == null) {
+                _encryptionAlgorithm = AlgorithmSuite.ALG_AES_256_GCM_IV12_TAG16_NO_KDF;
+            }
             // Default to AesGcm since it is the only active (non-legacy) content encryption strategy
             if (_asyncContentEncryptionStrategy == null) {
                 _asyncContentEncryptionStrategy = StreamingAesGcmContentStrategy

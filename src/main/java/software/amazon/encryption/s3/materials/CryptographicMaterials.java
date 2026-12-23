@@ -26,4 +26,29 @@ public interface CryptographicMaterials {
 
     Cipher getCipher(byte[] iv);
 
+    /**
+     * Returns the key commitment associated with these materials, if any.
+     * Only algorithm suites which support key commitment use a key commitment.
+     * @return the key commitment, or null if not applicable
+     */
+    default byte[] getKeyCommitment() {
+        return null;
+    }
+
+    /**
+     * Returns the Message ID associated with these materials, if any.
+     * Only algorithm suites which support key commitment use a Message ID.
+     * @return the Message ID, or null if not applicable
+     */
+    default byte[] messageId() {
+        return null;
+    }
+
+    /**
+     * Returns the IV associated with these materials, if any.
+     * @return the IV, or null if not set
+     */
+    default byte[] iv() {
+        return null;
+    }
 }

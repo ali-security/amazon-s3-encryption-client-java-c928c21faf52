@@ -18,9 +18,11 @@ public class ContentMetadata {
     private final Map<String, String> _encryptedDataKeyContext;
 
     private final byte[] _contentIv;
+    private final byte[] _contentMessageId;
     private final String _contentCipher;
     private final String _contentCipherTagLength;
     private final String _contentRange;
+    private final byte[] _keyCommitment;
 
     private ContentMetadata(Builder builder) {
         _algorithmSuite = builder._algorithmSuite;
@@ -30,9 +32,11 @@ public class ContentMetadata {
         _encryptedDataKeyContext = builder._encryptedDataKeyContext;
 
         _contentIv = builder._contentIv;
+        _contentMessageId = builder._contentMessageId;
         _contentCipher = builder._contentCipher;
         _contentCipherTagLength = builder._contentCipherTagLength;
         _contentRange = builder._contentRange;
+        _keyCommitment = builder._keyCommitment;
     }
 
     public static Builder builder() {
@@ -68,6 +72,17 @@ public class ContentMetadata {
         return _contentIv.clone();
     }
 
+    /**
+     * The Message ID is only present for objects encrypted with an algorithm suite which supports key commitment.
+     * @return a copy of the Message ID, or null if not present
+     */
+    public byte[] contentMessageId() {
+        if (_contentMessageId == null) {
+            return null;
+        }
+        return _contentMessageId.clone();
+    }
+
     public String contentCipher() {
         return _contentCipher;
     }
@@ -80,6 +95,14 @@ public class ContentMetadata {
         return _contentRange;
     }
 
+    /**
+     * The key commitment is only present for objects encrypted with an algorithm suite which supports key commitment.
+     * @return a copy of the key commitment, or null if not present
+     */
+    public byte[] keyCommitment() {
+        return _keyCommitment != null ? _keyCommitment.clone() : null;
+    }
+
     public static class Builder {
         private AlgorithmSuite _algorithmSuite;
 
@@ -88,9 +111,11 @@ public class ContentMetadata {
         private Map<String, String> _encryptedDataKeyContext;
 
         private byte[] _contentIv;
+        private byte[] _contentMessageId;
         private String _contentCipher;
         private String _contentCipherTagLength;
         public String _contentRange;
+        private byte[] _keyCommitment;
 
         private Builder() {
 
@@ -117,7 +142,17 @@ public class ContentMetadata {
         }
 
         public Builder contentIv(byte[] contentIv) {
-            _contentIv = contentIv.clone();
+            _contentIv = contentIv == null ? null : contentIv.clone();
+            return this;
+        }
+
+        public Builder contentMessageId(byte[] contentMessageId) {
+            _contentMessageId = contentMessageId == null ? null : contentMessageId.clone();
+            return this;
+        }
+
+        public Builder keyCommitment(byte[] keyCommitment) {
+            _keyCommitment = keyCommitment == null ? null : keyCommitment.clone();
             return this;
         }
 

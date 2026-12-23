@@ -8,6 +8,7 @@ import software.amazon.awssdk.core.async.SdkPublisher;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.encryption.s3.CommitmentPolicy;
 import software.amazon.encryption.s3.S3EncryptionClientException;
 import software.amazon.encryption.s3.algorithms.AlgorithmSuite;
 import software.amazon.encryption.s3.legacy.internal.AesCtrUtils;
@@ -17,12 +18,8 @@ import software.amazon.encryption.s3.materials.DecryptMaterialsRequest;
 import software.amazon.encryption.s3.materials.DecryptionMaterials;
 import software.amazon.encryption.s3.materials.EncryptedDataKey;
 
-import javax.crypto.Cipher;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.IvParameterSpec;
 import java.nio.ByteBuffer;
-import java.security.GeneralSecurityException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -41,6 +38,7 @@ public class GetEncryptedObjectPipeline {
     private final boolean _enableLegacyUnauthenticatedModes;
     private final boolean _enableDelayedAuthentication;
     private final long _bufferSize;
+    private final CommitmentPolicy _commitmentPolicy;
 
     public static Builder builder() {
         return new Builder();
@@ -52,6 +50,7 @@ public class GetEncryptedObjectPipeline {
         this._enableLegacyUnauthenticatedModes = builder._enableLegacyUnauthenticatedModes;
         this._enableDelayedAuthentication = builder._enableDelayedAuthentication;
         this._bufferSize = builder._bufferSize;
+        this._commitmentPolicy = builder._commitmentPolicy;
     }
 
     public <T> CompletableFuture<T> getObject(GetObjectRequest getObjectRequest, AsyncResponseTransformer<GetObjectResponse, T> asyncResponseTransformer) {
@@ -75,6 +74,19 @@ public class GetEncryptedObjectPipeline {
             throw new S3EncryptionClientException("Enable legacy unauthenticated modes to use legacy content decryption: " + algorithmSuite.cipherName());
         }
 
+        //= specification/s3-encryption/decryption.md#key-commitment
+        //= type=implication
+        //# The S3EC MUST validate the algorithm suite used for decryption against the key commitment policy before attempting to decrypt the content ciphertext.
+        if (_commitmentPolicy.requiresDecrypt() && !algorithmSuite.isCommitting()) {
+            //= specification/s3-encryption/decryption.md#key-commitment
+            //= type=implication
+            //# If the commitment policy requires decryption using a committing algorithm suite, and the algorithm suite
+            //# associated with the object does not support key commitment, then the S3EC MUST throw an exception.
+            throw new S3EncryptionClientException("Commitment policy violation, decryption requires a committing algorithm suite, " +
+                    "but the object was encrypted with a non-committing algorithm. " +
+                    "Configure the client to allow non-committing algorithms.");
+        }
+
         List<EncryptedDataKey> encryptedDataKeys = Collections.singletonList(contentMetadata.encryptedDataKey());
 
         DecryptMaterialsRequest materialsRequest = DecryptMaterialsRequest.builder()
@@ -83,9 +95,16 @@ public class GetEncryptedObjectPipeline {
                 .encryptedDataKeys(encryptedDataKeys)
                 .encryptionContext(contentMetadata.encryptedDataKeyContext())
                 .ciphertextLength(getObjectResponse.contentLength())
+                .keyCommitment(contentMetadata.keyCommitment())
                 .build();
 
-        return _cryptoMaterialsManager.decryptMaterials(materialsRequest);
+        DecryptionMaterials materials = _cryptoMaterialsManager.decryptMaterials(materialsRequest);
+        if (materials == null) {
+            throw new S3EncryptionClientException("Decryption materials cannot be null. " +
+                    "This may be caused by a misconfigured custom CMM implementation or " +
+                    "a suppressed exception from metadata decoding or CMM invocation due to a network failure.");
+        }
+        return materials;
     }
 
     private class DecryptingResponseTransformer<T> implements AsyncResponseTransformer<GetObjectResponse, T> {
@@ -132,42 +151,38 @@ public class GetEncryptedObjectPipeline {
             long[] desiredRange = RangedGetUtils.getRange(materials.s3Request().range());
             long[] cryptoRange = RangedGetUtils.getCryptoRange(materials.s3Request().range());
             AlgorithmSuite algorithmSuite = materials.algorithmSuite();
-            SecretKey contentKey = materials.dataKey();
-            final int tagLength = algorithmSuite.cipherTagLengthBits();
             byte[] iv = contentMetadata.contentIv();
-            if (algorithmSuite == AlgorithmSuite.ALG_AES_256_CTR_IV16_TAG16_NO_KDF) {
+            byte[] messageId = contentMetadata.contentMessageId();
+            if (algorithmSuite.isCommitting()) {
+                // The IV is always the AES-GCM IV here; for ranged gets it is adjusted to an AES-CTR counter below
+                iv = new byte[AlgorithmSuite.ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY.iVLengthBytes()];
+                //= specification/s3-encryption/key-derivation.md#hkdf-operation
+                //# When encrypting or decrypting with ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY,
+                //# the IV used in the AES-GCM content encryption/decryption MUST consist entirely of bytes with the value 0x01.
+                Arrays.fill(iv, (byte) 0x01);
+            }
+
+            if (algorithmSuite == AlgorithmSuite.ALG_AES_256_CTR_IV16_TAG16_NO_KDF
+                    || algorithmSuite == AlgorithmSuite.ALG_AES_256_CTR_HKDF_SHA512_COMMIT_KEY) {
                 iv = AesCtrUtils.adjustIV(iv, cryptoRange[0]);
             }
-            try {
-                final Cipher cipher = CryptoFactory.createCipher(algorithmSuite.cipherName(), materials.cryptoProvider());
-                switch (algorithmSuite) {
-                    case ALG_AES_256_GCM_IV12_TAG16_NO_KDF:
-                        cipher.init(Cipher.DECRYPT_MODE, contentKey, new GCMParameterSpec(tagLength, iv));
-                        break;
-                    case ALG_AES_256_CTR_IV16_TAG16_NO_KDF:
-                    case ALG_AES_256_CBC_IV16_NO_KDF:
-                        cipher.init(Cipher.DECRYPT_MODE, contentKey, new IvParameterSpec(iv));
-                        break;
-                    default:
-                        throw new S3EncryptionClientException("Unknown algorithm: " + algorithmSuite.cipherName());
-                }
 
-                if (algorithmSuite.equals(AlgorithmSuite.ALG_AES_256_CBC_IV16_NO_KDF)
-                        || algorithmSuite.equals(AlgorithmSuite.ALG_AES_256_CTR_IV16_TAG16_NO_KDF)
-                        || _enableDelayedAuthentication) {
-                    // CBC and GCM with delayed auth enabled use a standard publisher
-                    CipherPublisher plaintextPublisher = new CipherPublisher(ciphertextPublisher,
-                            getObjectResponse.contentLength(), desiredRange, contentMetadata.contentRange(), algorithmSuite.cipherTagLengthBits(), materials, iv);
-                    wrappedAsyncResponseTransformer.onStream(plaintextPublisher);
-                } else {
-                    // Use buffered publisher for GCM when delayed auth is not enabled
-                    BufferedCipherPublisher plaintextPublisher = new BufferedCipherPublisher(ciphertextPublisher,
-                            getObjectResponse.contentLength(), materials, iv, _bufferSize);
-                    wrappedAsyncResponseTransformer.onStream(plaintextPublisher);
-                }
+            // Set MessageId or IV
+            materials.setIvAndMessageId(iv, messageId);
 
-            } catch (GeneralSecurityException e) {
-                throw new S3EncryptionClientException("Unable to " + algorithmSuite.cipherName() + " content decrypt.", e);
+            if (algorithmSuite.equals(AlgorithmSuite.ALG_AES_256_CBC_IV16_NO_KDF)
+                    || algorithmSuite.equals(AlgorithmSuite.ALG_AES_256_CTR_IV16_TAG16_NO_KDF)
+                    || algorithmSuite.equals(AlgorithmSuite.ALG_AES_256_CTR_HKDF_SHA512_COMMIT_KEY)
+                    || _enableDelayedAuthentication) {
+                // CBC and GCM with delayed auth enabled use a standard publisher
+                CipherPublisher plaintextPublisher = new CipherPublisher(ciphertextPublisher,
+                        getObjectResponse.contentLength(), desiredRange, contentMetadata.contentRange(), algorithmSuite.cipherTagLengthBits(), materials, iv, messageId);
+                wrappedAsyncResponseTransformer.onStream(plaintextPublisher);
+            } else {
+                // Use buffered publisher for GCM when delayed auth is not enabled
+                BufferedCipherPublisher plaintextPublisher = new BufferedCipherPublisher(ciphertextPublisher,
+                        getObjectResponse.contentLength(), materials, iv, messageId, _bufferSize);
+                wrappedAsyncResponseTransformer.onStream(plaintextPublisher);
             }
         }
     }
@@ -178,6 +193,7 @@ public class GetEncryptedObjectPipeline {
         private boolean _enableLegacyUnauthenticatedModes;
         private boolean _enableDelayedAuthentication;
         private long _bufferSize;
+        private CommitmentPolicy _commitmentPolicy;
 
         private Builder() {
         }
@@ -212,7 +228,15 @@ public class GetEncryptedObjectPipeline {
             return this;
         }
 
+        public Builder commitmentPolicy(CommitmentPolicy commitmentPolicy) {
+            this._commitmentPolicy = commitmentPolicy;
+            return this;
+        }
+
         public GetEncryptedObjectPipeline build() {
+            if (_commitmentPolicy == null) {
+                _commitmentPolicy = CommitmentPolicy.FORBID_ENCRYPT_ALLOW_DECRYPT;
+            }
             return new GetEncryptedObjectPipeline(this);
         }
     }

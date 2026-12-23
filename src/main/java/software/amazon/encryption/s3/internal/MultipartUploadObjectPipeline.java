@@ -42,6 +42,7 @@ public class MultipartUploadObjectPipeline {
     final private CryptographicMaterialsManager _cryptoMaterialsManager;
     final private MultipartContentEncryptionStrategy _contentEncryptionStrategy;
     final private ContentMetadataEncodingStrategy _contentMetadataEncodingStrategy;
+    final private AlgorithmSuite _encryptionAlgorithm;
     /**
      * Map of data about in progress encrypted multipart uploads.
      */
@@ -53,6 +54,7 @@ public class MultipartUploadObjectPipeline {
         this._contentEncryptionStrategy = builder._contentEncryptionStrategy;
         this._contentMetadataEncodingStrategy = builder._contentMetadataEncodingStrategy;
         this._multipartUploadMaterials = builder._multipartUploadMaterials;
+        this._encryptionAlgorithm = builder._encryptionAlgorithm;
     }
 
     public static Builder builder() {
@@ -61,14 +63,22 @@ public class MultipartUploadObjectPipeline {
 
     public CreateMultipartUploadResponse createMultipartUpload(CreateMultipartUploadRequest request) {
         EncryptionMaterialsRequest.Builder requestBuilder = EncryptionMaterialsRequest.builder()
+                .encryptionAlgorithm(_encryptionAlgorithm)
                 .s3Request(request);
 
         EncryptionMaterials materials = _cryptoMaterialsManager.getEncryptionMaterials(requestBuilder.build());
+        if (materials == null) {
+            throw new S3EncryptionClientException("Encryption materials cannot be null during content encryption. " +
+                    "This may be caused by a misconfigured custom CMM implementation, or " +
+                    "a suppressed exception from CMM invocation due to a network failure.");
+        }
 
         MultipartEncryptedContent encryptedContent = _contentEncryptionStrategy.initMultipartEncryption(materials);
 
+        // Committing algorithm suites store the Message ID in place of the IV
+        final byte[] contentIV = materials.algorithmSuite().isCommitting() ? materials.messageId() : encryptedContent.getIv();
         Map<String, String> metadata = new HashMap<>(request.metadata());
-        metadata = _contentMetadataEncodingStrategy.encodeMetadata(materials, encryptedContent.getIv(), metadata);
+        metadata = _contentMetadataEncodingStrategy.encodeMetadata(materials, contentIV, metadata);
         request = request.toBuilder()
                 .overrideConfiguration(API_NAME_INTERCEPTOR)
                 .metadata(metadata).build();
@@ -79,6 +89,7 @@ public class MultipartUploadObjectPipeline {
                 .fromEncryptionMaterials(materials)
                 .cipher(encryptedContent.getCipher())
                 .build();
+        mpuMaterials.setIvAndMessageId(encryptedContent.iv(), encryptedContent.messageId());
 
         _multipartUploadMaterials.put(response.uploadId(), mpuMaterials);
 
@@ -145,7 +156,7 @@ public class MultipartUploadObjectPipeline {
                     partContentLength, // this MUST be the original contentLength; it refers to the plaintext stream
                     singleThreadExecutor
                 ),
-                ciphertextLength, materials, cipher.getIV(), isLastPart
+                ciphertextLength, materials, cipher.getIV(), materials.messageId(), isLastPart
             );
 
             // Ensure we haven't already seen the last part
@@ -223,6 +234,7 @@ public class MultipartUploadObjectPipeline {
         private SecureRandom _secureRandom;
         // To Create Cipher which is used in during uploadPart requests.
         private MultipartContentEncryptionStrategy _contentEncryptionStrategy;
+        private AlgorithmSuite _encryptionAlgorithm;
 
         private Builder() {
         }
@@ -247,7 +259,15 @@ public class MultipartUploadObjectPipeline {
             return this;
         }
 
+        public Builder encryptionAlgorithm(AlgorithmSuite encryptionAlgorithm) {
+            this._encryptionAlgorithm = encryptionAlgorithm;
+            return this;
+        }
+
         public MultipartUploadObjectPipeline build() {
+            if (_encryptionAlgorithm == null) {
+                _encryptionAlgorithm = AlgorithmSuite.ALG_AES_256_GCM_IV12_TAG16_NO_KDF;
+            }
             // Default to AesGcm since it is the only active (non-legacy) content encryption strategy
             if (_contentEncryptionStrategy == null) {
                 _contentEncryptionStrategy = StreamingAesGcmContentStrategy

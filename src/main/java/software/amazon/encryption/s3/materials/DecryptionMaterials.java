@@ -31,6 +31,9 @@ final public class DecryptionMaterials implements CryptographicMaterials {
 
     private long _ciphertextLength;
     private Provider _cryptoProvider;
+    final private byte[] _keyCommitment;
+    private byte[] _messageId;
+    private byte[] _iv;
 
     private DecryptionMaterials(Builder builder) {
         this._s3Request = builder._s3Request;
@@ -39,6 +42,9 @@ final public class DecryptionMaterials implements CryptographicMaterials {
         this._plaintextDataKey = builder._plaintextDataKey;
         this._ciphertextLength = builder._ciphertextLength;
         this._cryptoProvider = builder._cryptoProvider;
+        this._keyCommitment = builder._keyCommitment;
+        this._messageId = builder._messageId;
+        this._iv = builder._iv;
     }
 
     static public Builder builder() {
@@ -89,7 +95,27 @@ final public class DecryptionMaterials implements CryptographicMaterials {
 
     @Override
     public Cipher getCipher(byte[] iv) {
-        return CipherProvider.createAndInitCipher(this, iv);
+        return CipherProvider.createAndInitCipher(this, iv, this._messageId);
+    }
+
+    @Override
+    public byte[] getKeyCommitment() {
+        return _keyCommitment != null ? _keyCommitment.clone() : null;
+    }
+
+    @Override
+    public byte[] messageId() {
+        return _messageId;
+    }
+
+    @Override
+    public byte[] iv() {
+        return _iv;
+    }
+
+    public void setIvAndMessageId(byte[] iv, byte[] messageId) {
+        this._iv = iv;
+        this._messageId = messageId;
     }
 
     public Builder toBuilder() {
@@ -99,7 +125,8 @@ final public class DecryptionMaterials implements CryptographicMaterials {
                 .encryptionContext(_encryptionContext)
                 .plaintextDataKey(_plaintextDataKey)
                 .ciphertextLength(_ciphertextLength)
-                .cryptoProvider(_cryptoProvider);
+                .cryptoProvider(_cryptoProvider)
+                .keyCommitment(_keyCommitment);
     }
 
     static public class Builder {
@@ -110,6 +137,9 @@ final public class DecryptionMaterials implements CryptographicMaterials {
         private Map<String, String> _encryptionContext = Collections.emptyMap();
         private byte[] _plaintextDataKey = null;
         private long _ciphertextLength = -1;
+        private byte[] _keyCommitment = null;
+        private byte[] _messageId = null;
+        private byte[] _iv = null;
 
         private Builder() {
         }
@@ -143,6 +173,21 @@ final public class DecryptionMaterials implements CryptographicMaterials {
 
         public Builder cryptoProvider(Provider cryptoProvider) {
             _cryptoProvider = cryptoProvider;
+            return this;
+        }
+
+        public Builder keyCommitment(byte[] keyCommitment) {
+            _keyCommitment = keyCommitment;
+            return this;
+        }
+
+        public Builder iv(byte[] iv) {
+            _iv = iv;
+            return this;
+        }
+
+        public Builder messageId(byte[] messageId) {
+            _messageId = messageId;
             return this;
         }
 

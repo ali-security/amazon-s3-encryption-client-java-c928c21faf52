@@ -92,6 +92,8 @@ public class S3EncryptionClient extends DelegatingS3Client {
     private final boolean _enableMultipartPutObject;
     private final MultipartUploadObjectPipeline _multipartPipeline;
     private final long _bufferSize;
+    private final AlgorithmSuite _encryptionAlgorithm;
+    private final CommitmentPolicy _commitmentPolicy;
 
     private S3EncryptionClient(Builder builder) {
         super(builder._wrappedClient);
@@ -104,13 +106,25 @@ public class S3EncryptionClient extends DelegatingS3Client {
         _enableMultipartPutObject = builder._enableMultipartPutObject;
         _multipartPipeline = builder._multipartPipeline;
         _bufferSize = builder._bufferSize;
+        _encryptionAlgorithm = builder._encryptionAlgorithm;
+        _commitmentPolicy = builder._commitmentPolicy;
     }
 
     /**
      * Creates a builder that can be used to configure and create a {@link S3EncryptionClient}.
      */
     public static Builder builder() {
-        return new Builder();
+        return new Builder(CommitmentPolicy.FORBID_ENCRYPT_ALLOW_DECRYPT, AlgorithmSuite.ALG_AES_256_GCM_IV12_TAG16_NO_KDF);
+    }
+
+    /**
+     * Creates a builder that can be used to configure and create a {@link S3EncryptionClient}
+     * which encrypts and decrypts objects using an algorithm suite which supports key commitment.
+     * The builder defaults to the {@link CommitmentPolicy#REQUIRE_ENCRYPT_REQUIRE_DECRYPT} commitment policy and the
+     * {@link AlgorithmSuite#ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY} encryption algorithm.
+     */
+    public static Builder builderV4() {
+        return new Builder(CommitmentPolicy.REQUIRE_ENCRYPT_REQUIRE_DECRYPT, AlgorithmSuite.ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY);
     }
 
     /**
@@ -190,6 +204,7 @@ public class S3EncryptionClient extends DelegatingS3Client {
                 .s3AsyncClient(_wrappedAsyncClient)
                 .cryptoMaterialsManager(_cryptoMaterialsManager)
                 .secureRandom(_secureRandom)
+                .encryptionAlgorithm(_encryptionAlgorithm)
                 .build();
 
         ExecutorService singleThreadExecutor = Executors.newSingleThreadExecutor();
@@ -246,6 +261,7 @@ public class S3EncryptionClient extends DelegatingS3Client {
                 .enableLegacyUnauthenticatedModes(_enableLegacyUnauthenticatedModes)
                 .enableDelayedAuthentication(_enableDelayedAuthenticationMode)
                 .bufferSize(_bufferSize)
+                .commitmentPolicy(_commitmentPolicy)
                 .build();
 
         try {
@@ -520,9 +536,36 @@ public class S3EncryptionClient extends DelegatingS3Client {
         private SecureRandom _secureRandom = new SecureRandom();
         private boolean _enableLegacyUnauthenticatedModes = false;
         private long _bufferSize = -1L;
+        private AlgorithmSuite _encryptionAlgorithm;
+        private CommitmentPolicy _commitmentPolicy;
 
-        private Builder() {
+        private Builder(CommitmentPolicy commitmentPolicy, AlgorithmSuite encryptionAlgorithm) {
+            _commitmentPolicy = commitmentPolicy;
+            _encryptionAlgorithm = encryptionAlgorithm;
         }
+
+        /**
+         * Sets the encryption algorithm used to encrypt objects.
+         * The encryption algorithm MUST be compatible with the configured {@link CommitmentPolicy}.
+         * @param encryptionAlgorithm the {@link AlgorithmSuite} to use for encryption
+         * @return Returns a reference to this object so that method calls can be chained together.
+         */
+        public Builder encryptionAlgorithm(AlgorithmSuite encryptionAlgorithm) {
+            this._encryptionAlgorithm = encryptionAlgorithm;
+            return this;
+        }
+
+        /**
+         * Sets the key commitment policy, which controls whether objects are encrypted and decrypted
+         * with algorithm suites which support key commitment.
+         * @param commitmentPolicy the {@link CommitmentPolicy} to use
+         * @return Returns a reference to this object so that method calls can be chained together.
+         */
+        public Builder commitmentPolicy(CommitmentPolicy commitmentPolicy) {
+            this._commitmentPolicy = commitmentPolicy;
+            return this;
+        }
+
 
         /**
          * Sets the wrappedClient to be used for non-cryptographic operations.
@@ -762,6 +805,33 @@ public class S3EncryptionClient extends DelegatingS3Client {
          * @return an instance of the S3EncryptionClient
          */
         public S3EncryptionClient build() {
+            if (_encryptionAlgorithm == null || _commitmentPolicy == null) {
+                throw new S3EncryptionClientException("Both encryption algorithm and commitment policy must be configured.");
+            }
+            //= specification/s3-encryption/client.md#encryption-algorithm
+            //# The S3EC MUST validate that the configured encryption algorithm is not legacy.
+            if (_encryptionAlgorithm.isLegacy()) {
+                //= specification/s3-encryption/client.md#encryption-algorithm
+                //# If the configured encryption algorithm is legacy, then the S3EC MUST throw an exception.
+                throw new S3EncryptionClientException("Encryption algorithm provided is LEGACY! Please specify a fully-supported encryption algorithm.");
+            }
+            //= specification/s3-encryption/client.md#key-commitment
+            //# The S3EC MUST validate the configured Encryption Algorithm against the provided key commitment policy.
+            if (_commitmentPolicy.requiresEncrypt() && !_encryptionAlgorithm.isCommitting()) {
+                //= specification/s3-encryption/client.md#key-commitment
+                //# If the configured Encryption Algorithm is incompatible with the key commitment policy, then it MUST throw an exception.
+                throw new S3EncryptionClientException("The commitment policy requires encryption with a committing algorithm suite, " +
+                        "but the specified encryption algorithm does not support key commitment. " +
+                        "Please configure a committing algorithm suite such as ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY.");
+            }
+            if (_commitmentPolicy == CommitmentPolicy.FORBID_ENCRYPT_ALLOW_DECRYPT && _encryptionAlgorithm.isCommitting()) {
+                //= specification/s3-encryption/client.md#key-commitment
+                //# If the configured Encryption Algorithm is incompatible with the key commitment policy, then it MUST throw an exception.
+                throw new S3EncryptionClientException("The commitment policy forbids encryption with committing algorithm suites, " +
+                        "but the specified encryption algorithm supports key commitment. " +
+                        "Please configure a non-committing algorithm suite such as ALG_AES_256_GCM_IV12_TAG16_NO_KDF or change the commitment policy.");
+            }
+
             if (!onlyOneNonNull(_cryptoMaterialsManager, _keyring, _aesKey, _rsaKeyPair, _kmsKeyId)) {
                 throw new S3EncryptionClientException("Exactly one must be set of: crypto materials manager, keyring, AES key, RSA key pair, KMS key id");
             }
@@ -815,6 +885,7 @@ public class S3EncryptionClient extends DelegatingS3Client {
                     .s3AsyncClient(_wrappedAsyncClient)
                     .cryptoMaterialsManager(_cryptoMaterialsManager)
                     .secureRandom(_secureRandom)
+                    .encryptionAlgorithm(_encryptionAlgorithm)
                     .build();
 
             return new S3EncryptionClient(this);

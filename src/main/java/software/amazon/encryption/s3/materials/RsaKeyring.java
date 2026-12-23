@@ -3,6 +3,7 @@
 package software.amazon.encryption.s3.materials;
 
 import software.amazon.encryption.s3.S3EncryptionClientException;
+import software.amazon.encryption.s3.algorithms.AlgorithmSuite;
 import software.amazon.encryption.s3.internal.CryptoFactory;
 
 import javax.crypto.Cipher;
@@ -12,9 +13,9 @@ import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.Key;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.spec.MGF1ParameterSpec;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -117,8 +118,13 @@ public class RsaKeyring extends S3Keyring {
 
             // Create a pseudo-data key with the content encryption appended to the data key
             byte[] dataKey = materials.plaintextDataKey();
-            byte[] dataCipherName = materials.algorithmSuite().cipherName().getBytes(
-                    StandardCharsets.UTF_8);
+            byte[] dataCipherName;
+            if (materials.algorithmSuite().isCommitting()) {
+                // Committing algorithm suites bind the algorithm suite ID to the data key
+                dataCipherName = AlgorithmSuite.ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY.idAsString().getBytes(StandardCharsets.UTF_8);
+            } else {
+                dataCipherName = materials.algorithmSuite().cipherName().getBytes(StandardCharsets.UTF_8);
+            }
             byte[] pseudoDataKey = new byte[1 + dataKey.length + dataCipherName.length];
 
             pseudoDataKey[0] = (byte)dataKey.length;
@@ -156,8 +162,13 @@ public class RsaKeyring extends S3Keyring {
             System.arraycopy(pseudoDataKey, 1, dataKey, 0, dataKeyLengthBytes);
             System.arraycopy(pseudoDataKey, 1 + dataKeyLengthBytes, dataCipherName, 0, dataCipherNameLength);
 
-            byte[] expectedDataCipherName = materials.algorithmSuite().cipherName().getBytes(StandardCharsets.UTF_8);
-            if (!Arrays.equals(expectedDataCipherName, dataCipherName)) {
+            byte[] expectedDataCipherName;
+            if (materials.algorithmSuite().isCommitting()) {
+                expectedDataCipherName = AlgorithmSuite.ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY.idAsString().getBytes(StandardCharsets.UTF_8);
+            } else {
+                expectedDataCipherName = materials.algorithmSuite().cipherName().getBytes(StandardCharsets.UTF_8);
+            }
+            if (!MessageDigest.isEqual(expectedDataCipherName, dataCipherName)) {
                 throw new S3EncryptionClientException("The data cipher does not match the data cipher used for encryption. The object may be altered or corrupted");
             }
 

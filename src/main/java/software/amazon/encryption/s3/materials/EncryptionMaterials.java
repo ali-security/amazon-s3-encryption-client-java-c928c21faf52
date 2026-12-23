@@ -4,6 +4,7 @@ package software.amazon.encryption.s3.materials;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import software.amazon.awssdk.services.s3.model.S3Request;
+import software.amazon.encryption.s3.S3EncryptionClientException;
 import software.amazon.encryption.s3.algorithms.AlgorithmSuite;
 import software.amazon.encryption.s3.internal.CipherMode;
 import software.amazon.encryption.s3.internal.CipherProvider;
@@ -11,6 +12,7 @@ import software.amazon.encryption.s3.internal.CipherProvider;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
+import java.security.MessageDigest;
 import java.security.Provider;
 import java.util.Collections;
 import java.util.List;
@@ -33,6 +35,10 @@ final public class EncryptionMaterials implements CryptographicMaterials {
     private final Provider _cryptoProvider;
     private final long _plaintextLength;
     private final long _ciphertextLength;
+    // Key Commitment is set during the encryption process
+    private byte[] _keyCommitment;
+    private byte[] _iv;
+    private byte[] _messageId;
 
     private EncryptionMaterials(Builder builder) {
         this._s3Request = builder._s3Request;
@@ -43,6 +49,8 @@ final public class EncryptionMaterials implements CryptographicMaterials {
         this._cryptoProvider = builder._cryptoProvider;
         this._plaintextLength = builder._plaintextLength;
         this._ciphertextLength = _plaintextLength + _algorithmSuite.cipherTagLengthBytes();
+        this._keyCommitment = builder._keyCommitment;
+        this._iv = builder._iv;
     }
 
     static public Builder builder() {
@@ -108,7 +116,37 @@ final public class EncryptionMaterials implements CryptographicMaterials {
 
     @Override
     public Cipher getCipher(byte[] iv) {
-        return CipherProvider.createAndInitCipher(this, iv);
+        if (_iv != null && !MessageDigest.isEqual(iv, _iv)) {
+            throw new S3EncryptionClientException("IV does not match!");
+        }
+        return CipherProvider.createAndInitCipher(this, iv, _messageId);
+    }
+
+    @Override
+    public byte[] getKeyCommitment() {
+        return _keyCommitment != null ? _keyCommitment.clone() : null;
+    }
+
+    public void setKeyCommitment(byte[] keyCommitment) {
+        _keyCommitment = keyCommitment;
+    }
+
+    @Override
+    public byte[] messageId() {
+        return _messageId != null ? _messageId.clone() : null;
+    }
+
+    @Override
+    public byte[] iv() {
+        return _iv != null ? _iv.clone() : null;
+    }
+
+    public void setIvAndMessageId(byte[] iv, byte[] messageId) {
+        this._iv = iv;
+        this._messageId = messageId;
+        // Once we have an IV, we can initialize a cipher, which validates
+        // the IV and Message ID and derives the key commitment, if any
+        CipherProvider.createAndInitCipher(this, iv, messageId);
     }
 
     public Builder toBuilder() {
@@ -119,7 +157,8 @@ final public class EncryptionMaterials implements CryptographicMaterials {
                 .encryptedDataKeys(_encryptedDataKeys)
                 .plaintextDataKey(_plaintextDataKey)
                 .cryptoProvider(_cryptoProvider)
-                .plaintextLength(_plaintextLength);
+                .plaintextLength(_plaintextLength)
+                .keyCommitment(_keyCommitment);
     }
 
     static public class Builder {
@@ -132,6 +171,8 @@ final public class EncryptionMaterials implements CryptographicMaterials {
         private byte[] _plaintextDataKey = null;
         private long _plaintextLength = -1;
         private Provider _cryptoProvider = null;
+        private byte[] _keyCommitment = null;
+        private byte[] _iv = null;
 
         private Builder() {
         }
@@ -171,6 +212,16 @@ final public class EncryptionMaterials implements CryptographicMaterials {
 
         public Builder plaintextLength(long plaintextLength) {
             _plaintextLength = plaintextLength;
+            return this;
+        }
+
+        public Builder keyCommitment(byte[] keyCommitment) {
+            _keyCommitment = keyCommitment;
+            return this;
+        }
+
+        public Builder iV(byte[] iv) {
+            _iv = iv;
             return this;
         }
 

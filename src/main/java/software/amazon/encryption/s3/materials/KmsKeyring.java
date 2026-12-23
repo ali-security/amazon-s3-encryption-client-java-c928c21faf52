@@ -18,6 +18,7 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Request;
 import software.amazon.encryption.s3.S3EncryptionClient;
 import software.amazon.encryption.s3.S3EncryptionClientException;
+import software.amazon.encryption.s3.algorithms.AlgorithmSuite;
 import software.amazon.encryption.s3.internal.ApiNameVersion;
 
 import java.nio.charset.StandardCharsets;
@@ -101,7 +102,12 @@ public class KmsKeyring extends S3Keyring {
                 throw new S3EncryptionClientException(ENCRYPTION_CONTEXT_ALGORITHM_KEY + " is a reserved key for the S3 encryption client");
             }
 
-            encryptionContext.put(ENCRYPTION_CONTEXT_ALGORITHM_KEY, materials.algorithmSuite().cipherName());
+            if (materials.algorithmSuite().isCommitting()) {
+                // Committing algorithm suites bind the algorithm suite ID to the encrypted data key
+                encryptionContext.put(ENCRYPTION_CONTEXT_ALGORITHM_KEY, AlgorithmSuite.ALG_AES_256_GCM_HKDF_SHA512_COMMIT_KEY.idAsString());
+            } else {
+                encryptionContext.put(ENCRYPTION_CONTEXT_ALGORITHM_KEY, materials.algorithmSuite().cipherName());
+            }
 
             return materials.toBuilder()
                     .encryptionContext(encryptionContext)

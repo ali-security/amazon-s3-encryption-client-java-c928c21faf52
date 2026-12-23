@@ -18,6 +18,7 @@ public class DecryptMaterialsRequest {
     private final List<EncryptedDataKey> _encryptedDataKeys;
     private final Map<String, String> _encryptionContext;
     private final long _ciphertextLength;
+    private final byte[] _keyCommitment;
 
     private DecryptMaterialsRequest(Builder builder) {
         this._s3Request = builder._s3Request;
@@ -25,6 +26,7 @@ public class DecryptMaterialsRequest {
         this._encryptedDataKeys = builder._encryptedDataKeys;
         this._encryptionContext = builder._encryptionContext;
         this._ciphertextLength = builder._ciphertextLength;
+        this._keyCommitment = builder._keyCommitment;
     }
 
     static public Builder builder() {
@@ -63,6 +65,10 @@ public class DecryptMaterialsRequest {
         return _ciphertextLength;
     }
 
+    public byte[] keyCommitment() {
+        return _keyCommitment;
+    }
+
     static public class Builder {
 
         public GetObjectRequest _s3Request = null;
@@ -70,6 +76,7 @@ public class DecryptMaterialsRequest {
         private Map<String, String> _encryptionContext = Collections.emptyMap();
         private List<EncryptedDataKey> _encryptedDataKeys = Collections.emptyList();
         private long _ciphertextLength = -1;
+        private byte[] _keyCommitment = null;
 
         private Builder() {
         }
@@ -100,6 +107,11 @@ public class DecryptMaterialsRequest {
 
         public Builder ciphertextLength(long ciphertextLength) {
             _ciphertextLength = ciphertextLength;
+            return this;
+        }
+
+        public Builder keyCommitment(byte[] keyCommitment) {
+            _keyCommitment = keyCommitment;
             return this;
         }
 
