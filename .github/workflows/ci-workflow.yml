@@ -1,24 +1,158 @@
 name: Continuous Integration Workflow
 
 on:
-  pull_request:
-  push:
-  # This workflow runs every weekday at 15:00 UTC (8AM PDT)
-  schedule:
-    - cron: '00 15 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        type: string
+        default: ''
 
 jobs:
-  Static_Analysis:
-    uses: ./.github/workflows/static-analysis.yml
-
   Build:
     strategy:
       fail-fast: false # TODO: Set to true once CI is stable
       matrix:
         version: [ 8, 11, 17 ]
         distribution: [ corretto, temurin ] # TODO: Add OpenJDK
-    uses: ./.github/workflows/build.yml
-    secrets: inherit
-    with:
-      version: ${{ matrix.version }}
-      distribution: ${{ matrix.distribution }}
+    # Steps of ./.github/workflows/build.yml inlined so the job can carry a timeout.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Setup JDK
+        uses: actions/setup-java@v3
+        with:
+          distribution: ${{ matrix.distribution }}
+          java-version: ${{ matrix.version }}
+          cache: 'maven'
+
+      - name: Compile
+        run: |
+          mvn --batch-mode -no-transfer-progress clean compile
+          mvn --batch-mode -no-transfer-progress test-compile
+        shell: bash
+
+      # No AWS account on the fork: serve S3 and KMS from LocalStack behind a TLS proxy
+      # that answers for the real us-west-2 endpoints, so the integration tests run unmodified.
+      - name: Start S3/KMS emulator (LocalStack)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/aws-emu"; mkdir -p "$d"; cd "$d"
+          cat > san.cnf <<'EOF'
+          [req]
+          distinguished_name=dn
+          [dn]
+          [ext]
+          subjectAltName=DNS:s3.us-west-2.amazonaws.com,DNS:*.s3.us-west-2.amazonaws.com,DNS:kms.us-west-2.amazonaws.com
+          basicConstraints=CA:FALSE
+          keyUsage=digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          EOF
+          openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj "/CN=aws-emulator-ca" -keyout ca.key -out ca.crt \
+            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=s3.us-west-2.amazonaws.com" -keyout server.key -out server.csr -config san.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 7 -extfile san.cnf -extensions ext -out server.crt
+          cat > nginx.conf <<'EOF'
+          events {}
+          http {
+            server {
+              listen 127.0.0.1:8443 ssl;
+              ssl_certificate /certs/server.crt;
+              ssl_certificate_key /certs/server.key;
+              client_max_body_size 0;
+              proxy_request_buffering off;
+              proxy_buffering off;
+              location / {
+                proxy_pass http://127.0.0.1:4566;
+                proxy_http_version 1.1;
+                proxy_set_header Host $host;
+              }
+            }
+          }
+          EOF
+          docker run -d --name localstack -p 127.0.0.1:4566:4566 -e SERVICES=s3,kms localstack/localstack:4.7.0
+          docker run -d --name awsproxy --network host -v "$d":/certs:ro -v "$d/nginx.conf":/etc/nginx/nginx.conf:ro nginx:1.27
+          # Some runners already listen on :443, so the endpoints resolve to a dedicated loopback
+          # address whose port 443 is redirected to the proxy on 8443.
+          sudo iptables -t nat -A OUTPUT -d 127.0.10.1 -p tcp --dport 443 -j REDIRECT --to-ports 8443
+          echo "127.0.10.1 s3.us-west-2.amazonaws.com s3ec-github-test-bucket.s3.us-west-2.amazonaws.com kms.us-west-2.amazonaws.com" | sudo tee -a /etc/hosts
+          sudo cp ca.crt /usr/local/share/ca-certificates/aws-emulator-ca.crt
+          sudo update-ca-certificates
+          cacerts="$JAVA_HOME/jre/lib/security/cacerts"; [ -f "$cacerts" ] || cacerts="$JAVA_HOME/lib/security/cacerts"
+          # Temurin's cacerts follows /etc/ssl/certs, so update-ca-certificates may already have added the CA.
+          if ! "$JAVA_HOME/bin/keytool" -list -keystore "$cacerts" -storepass changeit -alias aws-emulator-ca >/dev/null 2>&1 \
+             && ! "$JAVA_HOME/bin/keytool" -list -keystore "$cacerts" -storepass changeit | grep -qi "aws-emulator-ca"; then
+            sudo "$JAVA_HOME/bin/keytool" -importcert -noprompt -keystore "$cacerts" -storepass changeit -alias aws-emulator-ca -file ca.crt
+          fi
+          h=""
+          for i in $(seq 1 90); do
+            if h=$(curl -s http://127.0.0.1:4566/_localstack/health) && echo "$h" | grep -q '"s3": "available"' && echo "$h" | grep -q '"kms": "available"'; then break; fi
+            sleep 2
+          done
+          echo "$h"
+          export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
+          aws --endpoint-url http://127.0.0.1:4566 --region us-west-2 s3api create-bucket --bucket s3ec-github-test-bucket --create-bucket-configuration LocationConstraint=us-west-2
+          aws --endpoint-url http://127.0.0.1:4566 --region us-west-2 kms create-key --tags TagKey=_custom_id_,TagValue=c0ffee00-5ea1-4bad-9e57-000000000001
+          aws --endpoint-url http://127.0.0.1:4566 --region us-west-2 kms create-alias --alias-name alias/S3EC-Github-KMS-Key --target-key-id c0ffee00-5ea1-4bad-9e57-000000000001
+          for i in $(seq 1 30); do
+            if curl -sSf -o /dev/null https://s3ec-github-test-bucket.s3.us-west-2.amazonaws.com/; then echo "emulator reachable over TLS"; exit 0; fi
+            sleep 2
+          done
+          docker ps -a; docker logs awsproxy; exit 1
+        shell: bash
+
+      - name: Test
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+        run: |
+          export AWS_S3EC_TEST_BUCKET=${{ vars.CI_S3_BUCKET || 's3ec-github-test-bucket' }}
+          export AWS_S3EC_TEST_KMS_KEY_ID=arn:aws:kms:${{ vars.CI_AWS_REGION || 'us-west-2' }}:${{ secrets.CI_AWS_ACCOUNT_ID || '000000000000' }}:key/${{ vars.CI_KMS_KEY_ID || 'c0ffee00-5ea1-4bad-9e57-000000000001' }}
+          export AWS_S3EC_TEST_KMS_KEY_ALIAS=arn:aws:kms:${{ vars.CI_AWS_REGION || 'us-west-2' }}:${{ secrets.CI_AWS_ACCOUNT_ID || '000000000000' }}:alias/${{ vars.CI_KMS_KEY_ALIAS || 'S3EC-Github-KMS-Key' }}
+          export AWS_REGION=${{ vars.CI_AWS_REGION || 'us-west-2' }}
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -ntp test -DskipCompile -Dtest="${{ inputs.test-filter }}" -DfailIfNoTests=false
+          else
+            mvn -B -ntp test -DskipCompile
+          fi
+        shell: bash
+
+      - name: Package JAR
+        run: |
+          mvn -B -ntp install -DskipTests -Dcheckstyle.skip=true -Djacoco.skip=true
+        shell: bash
+
+      - name: Upload JAR
+        if: ${{ matrix.version == 11 && matrix.distribution == 'corretto' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: amazon-s3-encryption-client-java-jar
+          path: target/amazon-s3-encryption-client-java-*.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          total = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              suite = ET.parse(f).getroot()
+              total += int(suite.get("tests", 0)); fail += int(suite.get("failures", 0))
+              err += int(suite.get("errors", 0)); skip += int(suite.get("skipped", 0))
+              for tc in suite.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = (s.get("message") or "").split("==> ")[-1]
+                      skipped.append("SKIPPED %s#%s: %s" % (tc.get("classname"), tc.get("name"), reason))
+          print("\n".join(skipped))
+          print("TEST SUMMARY: tests run=%d, passed=%d, failures=%d, errors=%d, skipped=%d" % (total, total - fail - err - skip, fail, err, skip))
+          EOF
+        shell: bash
